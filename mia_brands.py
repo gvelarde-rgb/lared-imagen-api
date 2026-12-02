@@ -13,14 +13,16 @@ captcha SiteGround, soporte AVIF, generación de imagen branded.
 
 import hashlib
 import io
+import json
 import os
 import re
 import struct
 import textwrap
 import time
+from datetime import datetime, timezone, timedelta
 
 import requests
-from flask import Blueprint, Response, jsonify, request, send_file
+from flask import Blueprint, Response, jsonify, request, send_file, current_app
 from PIL import Image, ImageDraw, ImageFont
 
 try:
@@ -255,6 +257,89 @@ def _guess_mime(url: str) -> str:
     return "image/jpeg"
 
 
+def _posts_from_public_html(page_html: str) -> list:
+    """Read published posts from Next.js data without executing page scripts.
+
+    WordPress GraphQL exposes `date` in the CMS local timezone (Guatemala).
+    Normalize it to date_gmt so RSS dates and article GUIDs stay unchanged.
+    """
+    decoder = json.JSONDecoder()
+    chunks = []
+    for match in re.finditer(r'self\.__next_f\.push\(\s*', page_html):
+        try:
+            value, _ = decoder.raw_decode(page_html[match.end():])
+        except ValueError:
+            continue
+        if isinstance(value, list) and len(value) > 1 and value[0] == 1 and isinstance(value[1], str):
+            chunks.append(value[1])
+
+    posts = {}
+
+    def visit(value):
+        if isinstance(value, list):
+            for child in value:
+                visit(child)
+        elif isinstance(value, dict):
+            if all(isinstance(value.get(key), str) and value[key] for key in ('title', 'slug', 'date')):
+                try:
+                    dt = datetime.fromisoformat(value['date'].replace('Z', '+00:00'))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone(timedelta(hours=-6)))
+                    dt = dt.astimezone(timezone.utc)
+                except ValueError:
+                    return
+                # Never send scheduled/future articles to Make.
+                if dt > datetime.now(timezone.utc):
+                    return
+                image = (value.get('featuredImage') or {}).get('node') or {}
+                posts[value['slug']] = {
+                    'slug': value['slug'],
+                    'title': {'rendered': value['title']},
+                    'excerpt': {'rendered': value.get('excerpt') or ''},
+                    'date_gmt': dt.strftime('%Y-%m-%dT%H:%M:%S'),
+                    '_embedded': {'wp:featuredmedia': [{'source_url': image.get('sourceUrl', '')}]},
+                }
+            else:
+                for child in value.values():
+                    visit(child)
+
+    payload = ''.join(chunks)
+    for match in re.finditer(r'(?:^|\n)[0-9a-f]+:', payload):
+        try:
+            value, _ = decoder.raw_decode(payload[match.end():])
+        except ValueError:
+            continue
+        visit(value)
+    if not posts:
+        raise ValueError('No published articles with valid dates in public site data')
+    return sorted(posts.values(), key=lambda post: post['date_gmt'], reverse=True)[:10]
+
+
+def _fetch_brand_posts(brand_key: str) -> list:
+    """Use the public site first; retain WordPress as a fallback."""
+    brand = BRANDS[brand_key]
+    # These sites expose the same published WordPress records in their HTML.
+    # Keep 949 on its original source until its public data format is verified.
+    if brand_key in ('mia', 'globo', 'clasica'):
+        public_home = brand['public_base'].rsplit('/articulo', 1)[0]
+        try:
+            resp = requests.get(public_home, headers=BROWSER_HEADERS, timeout=(5, 15))
+            resp.raise_for_status()
+            resp.encoding = 'utf-8'
+            return _posts_from_public_html(resp.text)
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+            current_app.logger.warning('Public feed source failed for %s: %s', brand_key, exc)
+
+    session = _get_sg_session(brand['cms_domain'])
+    resp = session.get(f"{brand['wp_api_base']}/posts?per_page=10&_embed", timeout=20)
+    resp.encoding = 'utf-8'
+    resp.raise_for_status()
+    posts = resp.json()
+    if not isinstance(posts, list) or not posts:
+        raise ValueError('WordPress returned no articles')
+    return posts
+
+
 def _build_rss(brand_key: str) -> Response:
     """Build an RSS feed from the WP REST API for a given brand."""
     import html as html_mod
@@ -262,15 +347,8 @@ def _build_rss(brand_key: str) -> Response:
 
     brand = BRANDS[brand_key]
     domain = brand["cms_domain"]
-    api_base = brand["wp_api_base"]
-
     try:
-        session = _get_sg_session(domain)
-        api_url = f"{api_base}/posts?per_page=10&_embed"
-        resp = session.get(api_url, timeout=20)
-        resp.encoding = "utf-8"
-        resp.raise_for_status()
-        posts = resp.json()
+        posts = _fetch_brand_posts(brand_key)
     except Exception as e:
         return Response(f"Error fetching WP API: {e}", status=502, mimetype="text/plain")
 
@@ -314,7 +392,7 @@ def _build_rss(brand_key: str) -> Response:
         media_tag = ""
         if img_url:
             mime = _guess_mime(img_url)
-            media_tag = f'<media:content url="{img_url}" type="{mime}" medium="image" />'
+            media_tag = f'<media:content url="{html_mod.escape(img_url, quote=True)}" type="{mime}" medium="image" />'
 
         items_xml.append(f"""    <item>
       <title>{title_escaped}</title>
@@ -618,3 +696,4 @@ def n949_debug_fetch():
         })
     except Exception as e:
         return jsonify({"error": str(e)})
+
